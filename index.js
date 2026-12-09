@@ -1089,7 +1089,7 @@ function overlayWatchFrame(frame) {
     if (!doc || !doc.documentElement) {
         return;
     }
-    const entry = { observer: null };
+    const entry = { observer: null, saved: null };
     try {
         const observer = new MutationObserver(() => scheduleOverlayInspect());
         observer.observe(doc.documentElement, {
@@ -1109,8 +1109,19 @@ function pinOverlayFrame(frame, width, height) {
     const nextWidth = `${Math.round(width)}px`;
     const nextHeight = `${Math.round(height)}px`;
 
-    // Writing the same value again would mutate the style attribute, which the frame watcher
-    // turns into another inspection — a 250 ms loop. Only touch the style when it changes.
+    // Remember what the page itself had there, so releasing restores the original
+    // inline values instead of leaving the frame without the size the app gave it.
+    const entry = state.overlayFrames.get(frame);
+    if (entry && !entry.saved) {
+        entry.saved = {
+            width: [frame.style.getPropertyValue('width'), frame.style.getPropertyPriority('width')],
+            height: [frame.style.getPropertyValue('height'), frame.style.getPropertyPriority('height')],
+            left: [frame.style.getPropertyValue('left'), frame.style.getPropertyPriority('left')],
+            top: [frame.style.getPropertyValue('top'), frame.style.getPropertyPriority('top')],
+        };
+    }
+
+    // Only touch the style when it changes.
     if (frame.style.getPropertyValue('width') !== nextWidth
         || frame.style.getPropertyValue('height') !== nextHeight
         || frame.style.getPropertyValue('left') !== '0px'
@@ -1120,14 +1131,41 @@ function pinOverlayFrame(frame, width, height) {
         frame.style.setProperty('left', '0px', 'important');
         frame.style.setProperty('top', '0px', 'important');
     }
+    if (entry) {
+        entry.pinned = { width: nextWidth, height: nextHeight, left: '0px', top: '0px' };
+    }
     frame.dataset.ttUiZoomPinned = '1';
 }
 
 function releaseOverlayFrame(frame) {
-    frame.style.removeProperty('width');
-    frame.style.removeProperty('height');
-    frame.style.removeProperty('left');
-    frame.style.removeProperty('top');
+    const entry = state.overlayFrames.get(frame);
+    const saved = entry ? entry.saved : null;
+    const pinned = entry ? entry.pinned : null;
+
+    const restore = (property) => {
+        // If the page wrote its own value after we pinned, that value is newer than ours and
+        // must win — restoring the pre-pin value would resurrect an old (often full-window) size.
+        if (pinned && pinned[property] !== undefined
+            && frame.style.getPropertyValue(property) !== pinned[property]) {
+            return;
+        }
+        const pair = saved ? saved[property] : null;
+        if (pair && pair[0]) {
+            frame.style.setProperty(property, pair[0], pair[1] || '');
+        } else {
+            frame.style.removeProperty(property);
+        }
+    };
+
+    restore('width');
+    restore('height');
+    restore('left');
+    restore('top');
+
+    if (entry) {
+        entry.saved = null;
+        entry.pinned = null;
+    }
     delete frame.dataset.ttUiZoomPinned;
 }
 
@@ -1143,6 +1181,12 @@ function inspectOverlayFrame(frame) {
         }
         if (staleStyle) {
             staleStyle.remove();
+        }
+        // A frame can be full-window for a moment while it is still loading and then settle
+        // into an inline embed (a status-bar card). Leaving the earlier pin in place would
+        // keep it wider than the message column and cut its right edge off, so undo it.
+        if (frame.dataset.ttUiZoomPinned) {
+            releaseOverlayFrame(frame);
         }
         return;
     }
