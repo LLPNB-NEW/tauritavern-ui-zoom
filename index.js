@@ -1042,22 +1042,17 @@ function overlayWatchFrame(frame) {
 }
 
 function inspectOverlayFrame(frame) {
-    let doc = null;
-    try {
-        doc = frame.contentDocument;
-    } catch {
-        return;
-    }
-    if (!doc || !doc.documentElement) {
-        return;
-    }
-
     const rect = frame.getBoundingClientRect();
-    const style = doc.getElementById(OVERLAY_RESCUE_STYLE_ID);
 
     if (!overlayCoversViewport(rect)) {
-        if (style) {
-            style.remove();
+        let staleStyle = null;
+        try {
+            staleStyle = frame.contentDocument?.getElementById(OVERLAY_RESCUE_STYLE_ID) || null;
+        } catch {
+            staleStyle = null;
+        }
+        if (staleStyle) {
+            staleStyle.remove();
         }
         return;
     }
@@ -1067,7 +1062,8 @@ function inspectOverlayFrame(frame) {
     // Safety net: an overlay editor is supposed to cover the window exactly once. If a
     // frame still reports a 100vw-sized box (a mount path the inline rewrite cannot see),
     // pin it to the viewport instead of leaving it 1.75x too large with its right-hand
-    // columns off screen.
+    // columns off screen. Nothing here needs the inner document, so the pin also reaches a
+    // cross-origin wrapper that hosts the real editor frame.
     const viewportWidth = Number(window.innerWidth) || 0;
     const viewportHeight = Number(window.innerHeight) || 0;
     if (viewportWidth && viewportHeight
@@ -1076,6 +1072,17 @@ function inspectOverlayFrame(frame) {
         frame.style.setProperty('height', `${viewportHeight}px`, 'important');
         frame.style.setProperty('left', '0px', 'important');
         frame.style.setProperty('top', '0px', 'important');
+    }
+
+    let doc = null;
+    try {
+        doc = frame.contentDocument;
+    } catch {
+        doc = null;
+    }
+    if (!doc || !doc.documentElement) {
+        // Cross-origin overlay: the pin above is the only lever we have.
+        return;
     }
 
     const root = doc.documentElement;
@@ -1129,6 +1136,85 @@ function scheduleOverlayInspect() {
             console.warn('[ui-zoom] overlay rescue failed', error);
         }
     }, 250);
+}
+
+function overlayDiagnostics() {
+    const round = value => Math.round(Number(value) * 10) / 10;
+    const report = {
+        zoom: state.zoom,
+        coordinateFix: state.coordinateFix,
+        panelGuard: state.panelGuard,
+        inner: [round(window.innerWidth), round(window.innerHeight)],
+        outer: [window.outerWidth, window.outerHeight],
+        dpr: window.devicePixelRatio,
+        frames: [],
+    };
+
+    document.querySelectorAll('iframe').forEach((frame, index) => {
+        const entry = { i: index };
+        try {
+            const rect = frame.getBoundingClientRect();
+            entry.rect = [round(rect.left), round(rect.top), round(rect.width), round(rect.height)];
+            entry.overlay = overlayCoversViewport(rect);
+        } catch {
+            entry.rect = null;
+        }
+        entry.style = String(frame.getAttribute('style') || '').slice(0, 140);
+        try {
+            const doc = frame.contentDocument;
+            entry.sameOrigin = Boolean(doc && doc.documentElement);
+            if (doc && doc.documentElement) {
+                entry.inner = [
+                    doc.documentElement.scrollWidth,
+                    doc.documentElement.clientWidth,
+                    doc.documentElement.scrollHeight,
+                    doc.documentElement.clientHeight,
+                ];
+                entry.rescued = Boolean(doc.getElementById(OVERLAY_RESCUE_STYLE_ID));
+                entry.title = String(doc.title || '').slice(0, 32);
+            }
+        } catch {
+            entry.sameOrigin = false;
+        }
+        report.frames.push(entry);
+    });
+
+    return report;
+}
+
+async function copyOverlayDiagnostics(textarea, button) {
+    const text = JSON.stringify(overlayDiagnostics());
+
+    if (textarea) {
+        textarea.hidden = false;
+        textarea.value = text;
+    }
+
+    let copied = false;
+    try {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+    } catch {
+        copied = false;
+    }
+
+    if (textarea && !copied) {
+        textarea.focus();
+        textarea.select();
+    }
+
+    if (button) {
+        const label = button.querySelector('span');
+        if (label) {
+            const original = label.textContent;
+            label.textContent = copied ? '已复制到剪贴板' : '已填入下面的框，请按 Ctrl+C';
+            window.setTimeout(() => {
+                label.textContent = original;
+            }, 4000);
+        }
+    }
+
+    return copied;
 }
 
 function applyZoom(value, options = {}) {
@@ -1287,6 +1373,13 @@ function createPanel() {
                         <span>页面宽度接近 100 时侧边栏铺满（推荐）</span>
                     </label>
                 </div>
+                <div class="tt-ui-zoom-row">
+                    <div id="tt_ui_zoom_diag" class="menu_button menu_button_icon" title="生成浮层诊断信息：窗口尺寸、缩放比例和每个浮层的位置、是否同源、内部是否溢出。排查「放大后浮层内容被裁」时，请复制这段文字发给开发者。">
+                        <i class="fa-solid fa-stethoscope"></i>
+                        <span>复制浮层诊断</span>
+                    </div>
+                </div>
+                <textarea id="tt_ui_zoom_diag_out" class="text_pole tt-ui-zoom-diag" rows="4" readonly hidden></textarea>
                 <small class="tt-ui-zoom-hint">
                     <b>Ctrl + 鼠标滚轮</b> 缩放整个界面，和浏览器一样；<b>Ctrl + 加号 / 减号</b> 放大缩小，<b>Ctrl + 0</b> 恢复 100%。<br>
                     如果这几个组合键被系统或 WebView 占用，请改用 <b>Ctrl + Alt + 加号 / 减号 / 0</b>，或直接拖动上面的滑块。<br>
@@ -1332,6 +1425,12 @@ function bindPanel(container) {
             refreshPanelGuard();
         });
     }
+
+    const diag = container.querySelector('#tt_ui_zoom_diag');
+    const diagOut = container.querySelector('#tt_ui_zoom_diag_out');
+    diag?.addEventListener('click', () => {
+        void copyOverlayDiagnostics(diagOut, diag);
+    });
 }
 
 function mountPanel() {
