@@ -354,41 +354,94 @@ function persistPanelGuardPreference(enabled) {
 // Viewport-unit compensation
 // ---------------------------------------------------------------------------
 
-function collectMatchedRuleTexts(sheet) {
+function compensatedDeclarations(style) {
+    const declarations = [];
+    for (let index = 0; index < style.length; index += 1) {
+        const property = style.item(index);
+        const value = style.getPropertyValue(property);
+        if (!hasViewportUnit(value)) {
+            continue;
+        }
+        const priority = style.getPropertyPriority(property);
+        declarations.push(`${property}:${rewriteViewportUnits(value)}${priority ? ` !${priority}` : ''}`);
+    }
+    return declarations.join(';');
+}
+
+/**
+ * Rebuild one rule with only its viewport-unit declarations kept.
+ *
+ * Copying whole rules into a later sheet is what breaks third-party cards: a rule that
+ * carries one `vh` also re-applies its `background`/`border`, and being later in the
+ * cascade it wins over the theme or preset that styled the card afterwards. Keeping just
+ * the compensated declarations preserves the original order for the properties we touch
+ * and leaves every other declaration exactly where it was.
+ */
+function compensateRule(rule) {
+    let text = '';
+    try {
+        text = rule.cssText || '';
+    } catch {
+        return '';
+    }
+    if (!text || !hasViewportUnit(text)) {
+        return '';
+    }
+
+    const selector = rule.selectorText || rule.keyText;
+    if (rule.style && selector) {
+        const declarations = compensatedDeclarations(rule.style);
+        let inner = '';
+        if (rule.cssRules && rule.cssRules.length) {
+            inner = Array.from(rule.cssRules).map(compensateRule).filter(Boolean).join('\n');
+        }
+        if (!declarations) {
+            return inner ? `${selector}{${inner}}` : '';
+        }
+        // CSS nesting keeps children inside their parent selector block.
+        return inner
+            ? `${selector}{${declarations}}\n${selector}{${inner}}`
+            : `${selector}{${declarations}}`;
+    }
+
+    if (!rule.cssRules || !rule.cssRules.length) {
+        return '';
+    }
+
+    const children = Array.from(rule.cssRules).map(compensateRule).filter(Boolean);
+    if (!children.length) {
+        return '';
+    }
+    const prelude = text.slice(0, text.indexOf('{')).trim();
+    return prelude ? `${prelude}{\n${children.join('\n')}\n}` : children.join('\n');
+}
+
+function collectSheetCompensation(sheet) {
     const cached = state.sheetCache.get(sheet);
-    if (cached) {
+    if (cached !== undefined) {
         return cached;
     }
 
-    const matched = [];
-    let rules = null;
+    const parts = [];
     try {
-        rules = sheet.cssRules;
-    } catch {
-        rules = null; // cross-origin sheet: nothing we can do about it.
-    }
-
-    if (rules) {
-        for (const rule of Array.from(rules)) {
-            let text = '';
-            try {
-                text = rule.cssText || '';
-            } catch {
-                text = '';
-            }
-            if (text && hasViewportUnit(text)) {
-                matched.push(text);
+        for (const rule of Array.from(sheet.cssRules || [])) {
+            const text = compensateRule(rule);
+            if (text) {
+                parts.push(text);
             }
         }
+    } catch {
+        // Cross-origin sheet: nothing we can read or rewrite.
     }
 
+    const result = parts.join('\n');
     // Only cache positive results: a stylesheet that is still empty (or filled later
     // in place) must be re-scanned on the next rebuild.
-    if (matched.length > 0) {
-        state.sheetCache.set(sheet, matched);
+    if (result) {
+        state.sheetCache.set(sheet, result);
     }
 
-    return matched;
+    return result;
 }
 
 function buildCompensationCss() {
@@ -399,8 +452,9 @@ function buildCompensationCss() {
         if (owner && owner.id === COMPENSATION_STYLE_ID) {
             continue;
         }
-        for (const ruleText of collectMatchedRuleTexts(sheet)) {
-            parts.push(rewriteViewportUnits(ruleText));
+        const css = collectSheetCompensation(sheet);
+        if (css) {
+            parts.push(css);
         }
     }
 
@@ -1291,6 +1345,108 @@ function chatDiagnostics() {
     }
 }
 
+/**
+ * Rendered-message inspector: preset/extension cards live inside `.mes_text` as plain
+ * markup, so a broken background or border can only be explained from the real DOM.
+ */
+function cardDiagnostics() {
+    const round = value => Math.round(Number(value) * 10) / 10;
+
+    const describe = element => {
+        let rect = null;
+        try {
+            const box = element.getBoundingClientRect();
+            rect = [round(box.left), round(box.top), round(box.width), round(box.height)];
+        } catch {
+            rect = null;
+        }
+
+        let style = null;
+        try {
+            const computed = getComputedStyle(element);
+            style = {
+                background: String(computed.getPropertyValue('background-color') || '').trim(),
+                backgroundImage: String(computed.getPropertyValue('background-image') || '').trim().slice(0, 60),
+                border: [
+                    computed.getPropertyValue('border-top-width'),
+                    computed.getPropertyValue('border-top-style'),
+                    computed.getPropertyValue('border-top-color'),
+                ].join(' ').trim(),
+                radius: String(computed.getPropertyValue('border-top-left-radius') || '').trim(),
+                width: String(computed.getPropertyValue('width') || '').trim(),
+                height: String(computed.getPropertyValue('height') || '').trim(),
+                maxHeight: String(computed.getPropertyValue('max-height') || '').trim(),
+                overflow: String(computed.getPropertyValue('overflow') || '').trim(),
+            };
+        } catch {
+            style = null;
+        }
+
+        return {
+            tag: String(element.tagName || '').toLowerCase(),
+            class: String(element.getAttribute('class') || '').slice(0, 60),
+            shadow: Boolean(element.shadowRoot),
+            rect,
+            style,
+        };
+    };
+
+    let messages = [];
+    try {
+        messages = Array.from(document.querySelectorAll('#chat .mes'));
+    } catch {
+        messages = [];
+    }
+
+    const message = messages.length ? messages[messages.length - 1] : null;
+    const text = message ? (message.querySelector('.mes_text') || message) : null;
+
+    let children = [];
+    if (text) {
+        try {
+            children = Array.from(text.children).slice(0, 10).map(describe);
+        } catch {
+            children = [];
+        }
+    }
+
+    const sheets = [];
+    try {
+        for (const sheet of Array.from(document.styleSheets)) {
+            let ruleCount = 0;
+            let viewportRuleCount = 0;
+            try {
+                const rules = sheet.cssRules || [];
+                ruleCount = rules.length;
+                for (const rule of Array.from(rules)) {
+                    if (hasViewportUnit(String(rule.cssText || ''))) {
+                        viewportRuleCount += 1;
+                    }
+                }
+            } catch {
+                ruleCount = -1;
+            }
+            const owner = sheet.ownerNode;
+            sheets.push({
+                id: owner && owner.id ? owner.id : '',
+                href: String(sheet.href || '').slice(0, 60),
+                adopted: !owner,
+                rules: ruleCount,
+                viewportRules: viewportRuleCount,
+            });
+        }
+    } catch {
+        // ignore
+    }
+
+    return {
+        messageCount: messages.length,
+        children,
+        html: text ? String(text.innerHTML || '').slice(0, 1200) : '',
+        sheets: sheets.slice(0, 24),
+    };
+}
+
 function overlayDiagnostics() {
     const round = value => Math.round(Number(value) * 10) / 10;
     const report = {
@@ -1302,6 +1458,13 @@ function overlayDiagnostics() {
         dpr: window.devicePixelRatio,
         frames: [],
         chat: chatDiagnostics(),
+        cards: (() => {
+            try {
+                return cardDiagnostics();
+            } catch (error) {
+                return { error: String(error && error.message ? error.message : error) };
+            }
+        })(),
     };
 
     const describe = (frame, depth, path) => {
