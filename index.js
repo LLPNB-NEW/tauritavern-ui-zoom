@@ -974,6 +974,16 @@ function notifyViewportChange() {
 
 const OVERLAY_RESCUE_STYLE_ID = 'tt_ui_zoom_overlay_scroll_rescue';
 const OVERLAY_RESCUE_CSS = 'html, body { overflow: auto !important; }';
+// Overlay editors (SPreset & co.) have two layout breakpoints of their own: below the narrow
+// one they collapse to a single pane, and their multi-column layout needs about 980 px. A
+// window can sit in the dead band between the two numbers, where the editor is neither narrow
+// enough to collapse nor wide enough to fit, so its right-hand column is clipped. Pulling the
+// overlay down to the narrow breakpoint puts it back on the layout it already ships.
+const OVERLAY_NARROW_BREAKPOINT = 840;
+const OVERLAY_WIDE_MINIMUM = 978;
+const LAST_OVERLAY_KEY = 'tauritavern.uiZoomLastOverlay';
+const OVERLAY_SNAPSHOT_MIN_INTERVAL_MS = 2000;
+let overlaySnapshotStamp = 0;
 
 function overlayFrameList() {
     const frames = [];
@@ -1041,6 +1051,32 @@ function overlayWatchFrame(frame) {
     state.overlayFrames.set(frame, entry);
 }
 
+function pinOverlayFrame(frame, width, height) {
+    const nextWidth = `${Math.round(width)}px`;
+    const nextHeight = `${Math.round(height)}px`;
+
+    // Writing the same value again would mutate the style attribute, which the frame watcher
+    // turns into another inspection — a 250 ms loop. Only touch the style when it changes.
+    if (frame.style.getPropertyValue('width') !== nextWidth
+        || frame.style.getPropertyValue('height') !== nextHeight
+        || frame.style.getPropertyValue('left') !== '0px'
+        || frame.style.getPropertyValue('top') !== '0px') {
+        frame.style.setProperty('width', nextWidth, 'important');
+        frame.style.setProperty('height', nextHeight, 'important');
+        frame.style.setProperty('left', '0px', 'important');
+        frame.style.setProperty('top', '0px', 'important');
+    }
+    frame.dataset.ttUiZoomPinned = '1';
+}
+
+function releaseOverlayFrame(frame) {
+    frame.style.removeProperty('width');
+    frame.style.removeProperty('height');
+    frame.style.removeProperty('left');
+    frame.style.removeProperty('top');
+    delete frame.dataset.ttUiZoomPinned;
+}
+
 function inspectOverlayFrame(frame) {
     const rect = frame.getBoundingClientRect();
 
@@ -1066,12 +1102,20 @@ function inspectOverlayFrame(frame) {
     // cross-origin wrapper that hosts the real editor frame.
     const viewportWidth = Number(window.innerWidth) || 0;
     const viewportHeight = Number(window.innerHeight) || 0;
-    if (viewportWidth && viewportHeight
-        && (rect.width > viewportWidth + 2 || rect.height > viewportHeight + 2)) {
-        frame.style.setProperty('width', `${viewportWidth}px`, 'important');
-        frame.style.setProperty('height', `${viewportHeight}px`, 'important');
-        frame.style.setProperty('left', '0px', 'important');
-        frame.style.setProperty('top', '0px', 'important');
+    const oversized = rect.width > viewportWidth + 2 || rect.height > viewportHeight + 2;
+    const inNarrowBand = viewportWidth > OVERLAY_NARROW_BREAKPOINT
+        && viewportWidth < OVERLAY_WIDE_MINIMUM;
+
+    if (viewportWidth && viewportHeight) {
+        if (oversized || inNarrowBand) {
+            pinOverlayFrame(
+                frame,
+                inNarrowBand ? OVERLAY_NARROW_BREAKPOINT : viewportWidth,
+                viewportHeight,
+            );
+        } else if (frame.dataset.ttUiZoomPinned) {
+            releaseOverlayFrame(frame);
+        }
     }
 
     let doc = null;
@@ -1115,12 +1159,44 @@ function inspectOverlayFrame(frame) {
 }
 
 function inspectOverlayFrames() {
+    let sawOverlay = false;
     for (const frame of overlayFrameList()) {
         try {
             inspectOverlayFrame(frame);
+            if (!sawOverlay && overlayCoversViewport(frame.getBoundingClientRect())) {
+                sawOverlay = true;
+            }
         } catch {
             // A frame can disappear between query and inspection.
         }
+    }
+    rememberOverlaySnapshot(sawOverlay);
+}
+
+function rememberOverlaySnapshot(sawOverlay) {
+    if (!sawOverlay) {
+        return;
+    }
+    const now = Date.now();
+    if (now - overlaySnapshotStamp < OVERLAY_SNAPSHOT_MIN_INTERVAL_MS) {
+        return;
+    }
+    overlaySnapshotStamp = now;
+    try {
+        const snapshot = { at: new Date(now).toISOString(), ...overlayDiagnostics() };
+        delete snapshot.lastOverlay;
+        localStorage.setItem(LAST_OVERLAY_KEY, JSON.stringify(snapshot));
+    } catch {
+        // Storage can be full or disabled; the live report is still available.
+    }
+}
+
+function readLastOverlaySnapshot() {
+    try {
+        const raw = localStorage.getItem(LAST_OVERLAY_KEY);
+        return raw ? JSON.parse(raw) : null;
+    } catch {
+        return null;
     }
 }
 
@@ -1150,15 +1226,18 @@ function overlayDiagnostics() {
         frames: [],
     };
 
-    document.querySelectorAll('iframe').forEach((frame, index) => {
-        const entry = { i: index };
+    const describe = (frame, depth, path) => {
+        const entry = { id: path, depth };
         try {
             const rect = frame.getBoundingClientRect();
-            entry.rect = [round(rect.left), round(rect.top), round(rect.width), round(rect.height)];
+            entry.rect = [
+                round(rect.left), round(rect.top), round(rect.width), round(rect.height),
+            ];
             entry.overlay = overlayCoversViewport(rect);
         } catch {
             entry.rect = null;
         }
+        entry.pinned = frame.dataset.ttUiZoomPinned === '1';
         entry.style = String(frame.getAttribute('style') || '').slice(0, 140);
         try {
             const doc = frame.contentDocument;
@@ -1176,8 +1255,37 @@ function overlayDiagnostics() {
         } catch {
             entry.sameOrigin = false;
         }
-        report.frames.push(entry);
-    });
+        return entry;
+    };
+
+    // Overlays are not always direct children of the app document: a host can wrap them in a
+    // same-origin sandbox frame, so walk down a few levels and report the whole tree.
+    const walk = (root, depth, prefix) => {
+        let list = null;
+        try {
+            list = root.querySelectorAll('iframe');
+        } catch {
+            return;
+        }
+        [...list].forEach((frame, index) => {
+            const path = prefix ? `${prefix}.${index}` : String(index);
+            report.frames.push(describe(frame, depth, path));
+            if (depth >= 3) {
+                return;
+            }
+            try {
+                const doc = frame.contentDocument;
+                if (doc && doc.documentElement) {
+                    walk(doc, depth + 1, path);
+                }
+            } catch {
+                // Cross-origin: nothing inside is readable.
+            }
+        });
+    };
+
+    walk(document, 0, '');
+    report.lastOverlay = readLastOverlaySnapshot();
 
     return report;
 }
