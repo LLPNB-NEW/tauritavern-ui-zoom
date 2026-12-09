@@ -1170,10 +1170,26 @@ function releaseOverlayFrame(frame) {
     delete frame.dataset.ttUiZoomPinned;
 }
 
+function overlayFrameIsOutOfFlow(frame) {
+    try {
+        const view = frame.ownerDocument && frame.ownerDocument.defaultView
+            ? frame.ownerDocument.defaultView
+            : window;
+        const position = view.getComputedStyle(frame).position;
+        return position === 'fixed' || position === 'absolute';
+    } catch {
+        return false;
+    }
+}
+
 function inspectOverlayFrame(frame) {
     const rect = frame.getBoundingClientRect();
 
-    if (!overlayCoversViewport(rect)) {
+    // Only a frame taken out of the flow can cover the window. An inline embed that merely
+    // happens to be as tall as the viewport (an expanded status-bar card) must be left at the
+    // width its container gives it — pinning it to the viewport would push it past the message
+    // column and cut its right edge off.
+    if (!overlayCoversViewport(rect) || !overlayFrameIsOutOfFlow(frame)) {
         let staleStyle = null;
         try {
             staleStyle = frame.contentDocument?.getElementById(OVERLAY_RESCUE_STYLE_ID) || null;
