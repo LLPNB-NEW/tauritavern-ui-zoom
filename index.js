@@ -128,8 +128,8 @@ const BASE_CSS = [
     '   units resolve against the unzoomed viewport, so such a frame ends up exactly one',
     '   zoom factor too large and only its top-left corner stays visible. The JS intercept',
     '   rewrites those writes; this rule clamps whatever still slips through. */',
-    'body > iframe[style*="100vw"],',
-    'body > iframe[style*="100vh"] {',
+    'iframe[style*="100vw"],',
+    'iframe[style*="100vh"] {',
     '    max-width: calc(100vw / var(--tt-ui-zoom)) !important;',
     '    max-height: calc(100vh / var(--tt-ui-zoom)) !important;',
     '}',
@@ -165,6 +165,8 @@ const state = {
     panelMounted: false,
     sheetCache: new WeakMap(),
     styleObserver: null,
+    overlayFrames: new WeakMap(),
+    overlayInspectTimer: 0,
 };
 
 /**
@@ -673,6 +675,9 @@ function installInlineStyleWatcher() {
             }
             for (const node of record.addedNodes) {
                 normalizeStyleTree(node);
+                if (node && node.nodeType === 1 && (node.tagName === 'IFRAME' || node.querySelector?.('iframe'))) {
+                    scheduleOverlayInspect();
+                }
             }
         }
     });
@@ -955,6 +960,177 @@ function notifyViewportChange() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Overlay scroll rescue
+//
+// Some scripts mount their editor as a same-origin iframe that covers the whole
+// viewport (SPreset Editor does) and draw a fixed-width desktop layout inside it.
+// Zooming in shrinks the CSS-pixel viewport, so that layout eventually gets wider
+// than the frame; the editor then hides the excess (body { overflow: hidden }) and
+// its right-hand columns become unreachable. A real browser zoom would have left a
+// horizontal scrollbar there, so re-enable scrolling while — and only while — the
+// document actually overflows. Nothing is touched for a frame that fits.
+// ---------------------------------------------------------------------------
+
+const OVERLAY_RESCUE_STYLE_ID = 'tt_ui_zoom_overlay_scroll_rescue';
+const OVERLAY_RESCUE_CSS = 'html, body { overflow: auto !important; }';
+
+function overlayFrameList() {
+    const frames = [];
+    const walk = (root, depth) => {
+        let list = null;
+        try {
+            list = root.querySelectorAll('iframe');
+        } catch {
+            return;
+        }
+        for (const frame of list) {
+            frames.push(frame);
+            if (depth >= 2) {
+                continue;
+            }
+            try {
+                const doc = frame.contentDocument;
+                if (doc && doc.documentElement) {
+                    walk(doc, depth + 1);
+                }
+            } catch {
+                // Cross-origin frame: its innards are not ours to touch.
+            }
+        }
+    };
+    walk(document, 0);
+    return frames;
+}
+
+function overlayCoversViewport(rect) {
+    const width = Number(window.innerWidth) || 0;
+    const height = Number(window.innerHeight) || 0;
+    if (!width || !height) {
+        return false;
+    }
+    return rect.width >= width * 0.9 && rect.height >= height * 0.9;
+}
+
+function overlayWatchFrame(frame) {
+    if (state.overlayFrames.has(frame)) {
+        return;
+    }
+    let doc = null;
+    try {
+        doc = frame.contentDocument;
+    } catch {
+        return;
+    }
+    if (!doc || !doc.documentElement) {
+        return;
+    }
+    const entry = { observer: null };
+    try {
+        const observer = new MutationObserver(() => scheduleOverlayInspect());
+        observer.observe(doc.documentElement, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ['class', 'style'],
+        });
+        entry.observer = observer;
+    } catch {
+        // Cross-origin or torn down mid-inspection; nothing to watch.
+    }
+    state.overlayFrames.set(frame, entry);
+}
+
+function inspectOverlayFrame(frame) {
+    let doc = null;
+    try {
+        doc = frame.contentDocument;
+    } catch {
+        return;
+    }
+    if (!doc || !doc.documentElement) {
+        return;
+    }
+
+    const rect = frame.getBoundingClientRect();
+    const style = doc.getElementById(OVERLAY_RESCUE_STYLE_ID);
+
+    if (!overlayCoversViewport(rect)) {
+        if (style) {
+            style.remove();
+        }
+        return;
+    }
+
+    overlayWatchFrame(frame);
+
+    // Safety net: an overlay editor is supposed to cover the window exactly once. If a
+    // frame still reports a 100vw-sized box (a mount path the inline rewrite cannot see),
+    // pin it to the viewport instead of leaving it 1.75x too large with its right-hand
+    // columns off screen.
+    const viewportWidth = Number(window.innerWidth) || 0;
+    const viewportHeight = Number(window.innerHeight) || 0;
+    if (viewportWidth && viewportHeight
+        && (rect.width > viewportWidth + 2 || rect.height > viewportHeight + 2)) {
+        frame.style.setProperty('width', `${viewportWidth}px`, 'important');
+        frame.style.setProperty('height', `${viewportHeight}px`, 'important');
+        frame.style.setProperty('left', '0px', 'important');
+        frame.style.setProperty('top', '0px', 'important');
+    }
+
+    const root = doc.documentElement;
+    const body = doc.body;
+    const overflowX = Math.max(
+        root.scrollWidth - root.clientWidth,
+        body ? body.scrollWidth - body.clientWidth : 0,
+    );
+    const overflowY = Math.max(
+        root.scrollHeight - root.clientHeight,
+        body ? body.scrollHeight - body.clientHeight : 0,
+    );
+
+    if (overflowX <= 2 && overflowY <= 2) {
+        if (style) {
+            style.remove();
+        }
+        return;
+    }
+
+    if (style) {
+        return;
+    }
+
+    const rescue = doc.createElement('style');
+    rescue.id = OVERLAY_RESCUE_STYLE_ID;
+    rescue.textContent = OVERLAY_RESCUE_CSS;
+    const host = doc.head || root;
+    host.appendChild(rescue);
+}
+
+function inspectOverlayFrames() {
+    for (const frame of overlayFrameList()) {
+        try {
+            inspectOverlayFrame(frame);
+        } catch {
+            // A frame can disappear between query and inspection.
+        }
+    }
+}
+
+function scheduleOverlayInspect() {
+    if (state.overlayInspectTimer) {
+        return;
+    }
+    state.overlayInspectTimer = window.setTimeout(() => {
+        state.overlayInspectTimer = 0;
+        try {
+            inspectOverlayFrames();
+        } catch (error) {
+            console.warn('[ui-zoom] overlay rescue failed', error);
+        }
+    }, 250);
+}
+
 function applyZoom(value, options = {}) {
     const { persist = true, announce = true } = options;
     const next = clampZoom(value);
@@ -973,6 +1149,7 @@ function applyZoom(value, options = {}) {
         showIndicator(next);
     }
     notifyViewportChange();
+    scheduleOverlayInspect();
 
     return next;
 }
@@ -1236,6 +1413,8 @@ function boot() {
     refreshPanelGuard();
     rebuildCompensation();
     watchStylesheets();
+    scheduleOverlayInspect();
+    window.addEventListener('resize', scheduleOverlayInspect);
 
     if (state.coordinateFix) {
         try {
