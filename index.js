@@ -1214,6 +1214,83 @@ function scheduleOverlayInspect() {
     }, 250);
 }
 
+/**
+ * Chat layout numbers: the report needs them to explain "正文显示不全" reports,
+ * which are usually about the chat column being wider than the viewport.
+ */
+function chatDiagnostics() {
+    const round = value => Math.round(Number(value) * 10) / 10;
+
+    const rectOf = element => {
+        if (!element) {
+            return null;
+        }
+        const rect = element.getBoundingClientRect();
+        return [
+            round(rect.left), round(rect.top), round(rect.width), round(rect.height),
+        ];
+    };
+
+    const computedOf = (element, properties) => {
+        if (!element) {
+            return null;
+        }
+        const style = getComputedStyle(element);
+        const out = {};
+        for (const property of properties) {
+            out[property] = String(style.getPropertyValue(property) || '').trim();
+        }
+        return out;
+    };
+
+    const docElement = document.documentElement;
+    const body = document.body;
+    const sheld = document.getElementById('sheld');
+    const chat = document.getElementById('chat');
+    const message = chat ? chat.querySelector('.mes') : null;
+    const messageText = message ? message.querySelector('.mes_text') : null;
+    const avatar = message
+        ? message.querySelector('.mesAvatarWrapper, .avatar')
+        : null;
+
+    try {
+        return {
+            viewport: [round(window.innerWidth), round(window.innerHeight)],
+        html: [
+            docElement.scrollWidth, docElement.clientWidth,
+            docElement.scrollHeight, docElement.clientHeight,
+        ],
+        body: body
+            ? [body.scrollWidth, body.clientWidth, round(body.getBoundingClientRect().width)]
+            : null,
+        sheldWidthVar: String(
+            getComputedStyle(docElement).getPropertyValue('--sheldWidth') || '',
+        ).trim(),
+        sheld: sheld
+            ? {
+                rect: rectOf(sheld),
+                inlineWidth: String(sheld.style.width || ''),
+                computedWidth: String(getComputedStyle(sheld).width || ''),
+            }
+            : null,
+        chat: chat ? { rect: rectOf(chat), scrollWidth: chat.scrollWidth } : null,
+        message: message ? { rect: rectOf(message) } : null,
+        messageText: messageText
+            ? {
+                rect: rectOf(messageText),
+                style: computedOf(messageText, ['width', 'font-size', 'line-height', 'padding', 'background-color', 'max-width']),
+            }
+            : null,
+        avatar: avatar
+            ? { rect: rectOf(avatar), display: String(getComputedStyle(avatar).display || '') }
+            : null,
+        topBar: rectOf(document.getElementById('top-bar') || document.getElementById('top-settings-holder')),
+        };
+    } catch (error) {
+        return { error: String(error && error.message ? error.message : error) };
+    }
+}
+
 function overlayDiagnostics() {
     const round = value => Math.round(Number(value) * 10) / 10;
     const report = {
@@ -1224,6 +1301,7 @@ function overlayDiagnostics() {
         outer: [window.outerWidth, window.outerHeight],
         dpr: window.devicePixelRatio,
         frames: [],
+        chat: chatDiagnostics(),
     };
 
     const describe = (frame, depth, path) => {
