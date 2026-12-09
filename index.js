@@ -1089,7 +1089,7 @@ function overlayWatchFrame(frame) {
     if (!doc || !doc.documentElement) {
         return;
     }
-    const entry = { observer: null, saved: null };
+    const entry = { observer: null, saved: null, pinned: null, band: false };
     try {
         const observer = new MutationObserver(() => scheduleOverlayInspect());
         observer.observe(doc.documentElement, {
@@ -1165,6 +1165,7 @@ function releaseOverlayFrame(frame) {
     if (entry) {
         entry.saved = null;
         entry.pinned = null;
+        entry.band = false;
     }
     delete frame.dataset.ttUiZoomPinned;
 }
@@ -1204,48 +1205,66 @@ function inspectOverlayFrame(frame) {
     const inNarrowBand = viewportWidth > OVERLAY_NARROW_BREAKPOINT
         && viewportWidth < OVERLAY_WIDE_MINIMUM;
 
-    if (viewportWidth && viewportHeight) {
-        if (oversized || inNarrowBand) {
-            pinOverlayFrame(
-                frame,
-                inNarrowBand ? OVERLAY_NARROW_BREAKPOINT : viewportWidth,
-                viewportHeight,
-            );
-        } else if (frame.dataset.ttUiZoomPinned) {
-            releaseOverlayFrame(frame);
-        }
-    }
-
     let doc = null;
     try {
         doc = frame.contentDocument;
     } catch {
         doc = null;
     }
-    if (!doc || !doc.documentElement) {
+
+    const root = doc && doc.documentElement ? doc.documentElement : null;
+    const body = doc ? doc.body : null;
+    let overflowX = 0;
+    let overflowY = 0;
+    if (root) {
+        overflowX = Math.max(
+            root.scrollWidth - root.clientWidth,
+            body ? body.scrollWidth - body.clientWidth : 0,
+        );
+        overflowY = Math.max(
+            root.scrollHeight - root.clientHeight,
+            body ? body.scrollHeight - body.clientHeight : 0,
+        );
+    }
+
+    const entry = state.overlayFrames.get(frame);
+    const bandPinned = Boolean(entry && entry.band);
+
+    if (viewportWidth && viewportHeight) {
+        // Only pull the overlay down to its narrow breakpoint when its own content really does
+        // not fit. A fluid overlay (a status-bar document, a full-window scene view) never
+        // reports horizontal overflow at the real window width, and squeezing it to the
+        // breakpoint would change its layout for no reason.
+        const needsNarrowBand = inNarrowBand && overflowX > 8 && !bandPinned;
+        if (oversized || needsNarrowBand) {
+            const narrow = needsNarrowBand || (inNarrowBand && overflowX > 8);
+            pinOverlayFrame(
+                frame,
+                narrow ? OVERLAY_NARROW_BREAKPOINT : viewportWidth,
+                viewportHeight,
+            );
+            if (entry) {
+                entry.band = narrow;
+            }
+        } else if (!inNarrowBand && !bandPinned && frame.dataset.ttUiZoomPinned) {
+            releaseOverlayFrame(frame);
+        }
+    }
+
+    if (!root) {
         // Cross-origin overlay: the pin above is the only lever we have.
         return;
     }
 
-    const root = doc.documentElement;
-    const body = doc.body;
-    const overflowX = Math.max(
-        root.scrollWidth - root.clientWidth,
-        body ? body.scrollWidth - body.clientWidth : 0,
-    );
-    const overflowY = Math.max(
-        root.scrollHeight - root.clientHeight,
-        body ? body.scrollHeight - body.clientHeight : 0,
-    );
-
+    const existingRescue = doc.getElementById(OVERLAY_RESCUE_STYLE_ID);
     if (overflowX <= 2 && overflowY <= 2) {
-        if (style) {
-            style.remove();
+        if (existingRescue) {
+            existingRescue.remove();
         }
         return;
     }
 
-    if (style) {
+    if (existingRescue) {
         return;
     }
 
